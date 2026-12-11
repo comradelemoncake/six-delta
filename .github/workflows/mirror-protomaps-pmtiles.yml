@@ -89,13 +89,19 @@ jobs:
         env:
           KEY: ${{ steps.pick.outputs.key }}
         run: |
-          # 140 GB / 10,000 multipart parts needs chunks of at least 14 MiB.
-          # 128 MiB x 8 in flight keeps memory around 1 GiB.
-          rclone copyurl "${SOURCE_BASE}/${KEY}" "r2:${R2_BUCKET}/${R2_PREFIX}/${KEY}" \
+          # Read through rclone's HTTP backend, not `copyurl`: the source
+          # connection drops every 15-25 minutes, and copyurl restarts the whole
+          # 140 GB file each time. The HTTP backend downloads byte ranges in
+          # parallel and reopens a dropped range from where it stopped.
+          # 140 GB / 10,000 multipart parts needs chunks of at least 14 MiB;
+          # 128 MiB x 8 streams keeps memory around 1 GiB.
+          rclone copyto ":http:${KEY}" "r2:${R2_BUCKET}/${R2_PREFIX}/${KEY}" \
+            --http-url "${SOURCE_BASE}" \
+            --multi-thread-streams 8 \
+            --multi-thread-cutoff 256M \
             --s3-chunk-size 128M \
-            --s3-upload-concurrency 8 \
-            --retries 5 \
-            --low-level-retries 20 \
+            --retries 3 \
+            --low-level-retries 50 \
             --stats 60s \
             --stats-one-line \
             -v
@@ -124,6 +130,14 @@ jobs:
           rclone copyto latest.json "r2:${R2_BUCKET}/${R2_PREFIX}/latest.json" \
             --header-upload "Cache-Control: no-cache" \
             --header-upload "Content-Type: application/json"
+
+      - name: Clean up abandoned multipart uploads
+        if: always()
+        run: |
+          # Failed attempts leave uploaded parts in R2 that are billed as
+          # storage until aborted. Only touch uploads older than 12 hours, so a
+          # run in progress is never affected.
+          rclone backend cleanup "r2:${R2_BUCKET}" -o max-age=12h -v || true
 
       - name: Prune old builds
         env:
