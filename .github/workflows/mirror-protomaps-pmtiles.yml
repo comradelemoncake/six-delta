@@ -1,0 +1,138 @@
+name: Mirror Protomaps planet .pmtiles to R2
+
+# Copies the newest daily Protomaps basemap build (build.protomaps.com, ~140 GB)
+# into our R2 bucket. The file is streamed straight from Protomaps to R2, so it
+# never touches the runner's disk. A build that is already in R2 is skipped, so
+# repeat pushes on the same day cost nothing.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Protomaps publishes around 09:00 UTC; pick it up a few hours later.
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "Build to mirror, e.g. 20261211.pmtiles (blank = latest)"
+        required: false
+        default: ""
+
+concurrency:
+  # Queue, never cancel: killing a half-finished 140 GB upload wastes the work.
+  group: mirror-protomaps-pmtiles
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BUILDS_URL: https://build-metadata.protomaps.dev/builds.json
+  SOURCE_BASE: https://build.protomaps.com
+  # Path inside the bucket that holds the builds and latest.json.
+  R2_PREFIX: protomaps
+  # How many daily builds to keep in R2 (each is ~140 GB).
+  KEEP_BUILDS: "2"
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      RCLONE_CONFIG_R2_TYPE: s3
+      RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+      RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      RCLONE_CONFIG_R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      RCLONE_CONFIG_R2_REGION: auto
+      RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+    steps:
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Pick build
+        id: pick
+        env:
+          REQUESTED: ${{ github.event.inputs.build }}
+        run: |
+          curl -fsSL --retry 5 "$BUILDS_URL" -o builds.json
+          if [ -n "$REQUESTED" ]; then
+            entry=$(jq -ce --arg k "$REQUESTED" '.[] | select(.key == $k)' builds.json) \
+              || { echo "::error::Build $REQUESTED is not in $BUILDS_URL"; exit 1; }
+          else
+            entry=$(jq -c 'sort_by(.key) | last' builds.json)
+          fi
+          key=$(jq -r .key <<<"$entry")
+          size=$(jq -r .size <<<"$entry")
+          echo "$entry" | jq .
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          echo "entry=$entry" >> "$GITHUB_OUTPUT"
+
+      - name: Check R2 for this build
+        id: check
+        env:
+          KEY: ${{ steps.pick.outputs.key }}
+          SIZE: ${{ steps.pick.outputs.size }}
+        run: |
+          have=$(rclone lsjson "r2:${R2_BUCKET}/${R2_PREFIX}/${KEY}" 2>/dev/null | jq -r '.[0].Size // empty' || true)
+          if [ "$have" = "$SIZE" ]; then
+            echo "$KEY is already in R2 ($SIZE bytes); skipping copy."
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Stream build into R2
+        if: steps.check.outputs.present != 'true'
+        env:
+          KEY: ${{ steps.pick.outputs.key }}
+        run: |
+          # 140 GB / 10,000 multipart parts needs chunks of at least 14 MiB.
+          # 128 MiB x 8 in flight keeps memory around 1 GiB.
+          rclone copyurl "${SOURCE_BASE}/${KEY}" "r2:${R2_BUCKET}/${R2_PREFIX}/${KEY}" \
+            --s3-chunk-size 128M \
+            --s3-upload-concurrency 8 \
+            --retries 5 \
+            --low-level-retries 20 \
+            --stats 60s \
+            --stats-one-line \
+            -v
+
+      - name: Verify size in R2
+        env:
+          KEY: ${{ steps.pick.outputs.key }}
+          SIZE: ${{ steps.pick.outputs.size }}
+        run: |
+          have=$(rclone lsjson "r2:${R2_BUCKET}/${R2_PREFIX}/${KEY}" | jq -r '.[0].Size')
+          if [ "$have" != "$SIZE" ]; then
+            echo "::error::Size mismatch for $KEY: R2 has $have bytes, expected $SIZE"
+            exit 1
+          fi
+          echo "Verified $KEY: $have bytes."
+
+      - name: Update latest.json
+        if: github.event.inputs.build == ''
+        env:
+          ENTRY: ${{ steps.pick.outputs.entry }}
+        run: |
+          jq --arg path "${R2_PREFIX}/$(jq -r .key <<<"$ENTRY")" \
+             --arg mirrored_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+             '. + {path: $path, mirrored_at: $mirrored_at}' <<<"$ENTRY" > latest.json
+          cat latest.json
+          rclone copyto latest.json "r2:${R2_BUCKET}/${R2_PREFIX}/latest.json" \
+            --header-upload "Cache-Control: no-cache" \
+            --header-upload "Content-Type: application/json"
+
+      - name: Prune old builds
+        env:
+          KEY: ${{ steps.pick.outputs.key }}
+        run: |
+          rclone lsf "r2:${R2_BUCKET}/${R2_PREFIX}/" --files-only --include "*.pmtiles" \
+            | sort | head -n "-${KEEP_BUILDS}" \
+            | while read -r old; do
+                [ "$old" = "$KEY" ] && continue
+                echo "Deleting $old"
+                rclone deletefile "r2:${R2_BUCKET}/${R2_PREFIX}/${old}"
+              done
